@@ -502,7 +502,7 @@ tr:hover td{background:#1c2030;}
       <div class="fg"><label>Groupe (optionnel)</label><select id="m-bloc"></select></div>
       <div class="fg" style="max-width:90px"><label>Coeff.</label><input type="number" id="m-coef" value="2" min="1" max="10"/></div>
       <div class="fg" style="max-width:90px"><label>Note sur</label><select id="m-sur"><option value="20">20</option><option value="10">10</option></select></div>
-      <div class="fg" style="display:flex;align-items:flex-end;"><button class="btn btn-gold" onclick="ajouterMatiere()">+ Ajouter</button></div>
+      <div class="fg" style="display:flex;align-items:flex-end;"><button class="btn btn-gold" onclick="ajouterMatiere()">+ Ajouter</button>&nbsp;<button class="btn btn-gold" onclick="sauverConfig()">💾 Enregistrer la configuration</button></div>
     </div>
     <div class="mt8"><button class="btn btn-blue btn-sm" onclick="loadPresetMatieres()">📚 Charger la liste du modèle CEG de Kou (M.E.S.F.P.T.)</button></div>
   </div>
@@ -573,6 +573,7 @@ tr:hover td{background:#1c2030;}
     <div class="card-head">Classe de travail</div>
     <div class="row">
       <div class="fg"><label>Classe sélectionnée</label><select id="sel-classe-eleves" onchange="renderEleves()"></select></div>
+      <div class="fg"><label>Ordre des élèves (toutes les classes)</label><select id="sel-ordre" onchange="changerOrdre(this.value)"><option value="fiche">Ordre de la fiche</option><option value="alpha">Alphabétique</option></select></div>
     </div>
     <div class="card-head" style="margin-top:10px">Ajouter un élève dans cette classe</div>
     <div class="row">
@@ -1029,11 +1030,18 @@ function sauverConfig(){
     annee:anneeScolaireDetectee(), // toujours calculée automatiquement, jamais saisie manuellement
     directeur:q('c-directeur').value, emailDirecteur:q('c-email-directeur').value.trim().toLowerCase(), emailDirecteur2:q('c-email-directeur2').value.trim().toLowerCase(),
     passage:parseFloat(q('c-passage').value)||10, tableauHonneur:parseInt(q('c-tableau').value)||5,
-    penalHeure:parseFloat(q('c-penal-heure').value)||0.25, penalMax:parseFloat(q('c-penal-max').value)||2, logo:DB.config.logo
+    penalHeure:parseFloat(q('c-penal-heure').value)||0.25, penalMax:parseFloat(q('c-penal-max').value)||2, logo:DB.config.logo, ordreEleves:DB.config.ordreEleves||'fiche'
   };
   q('c-annee').value=DB.config.annee;
   appliquerConfigHeader();
-  showAl('al-config','✔ Configuration enregistrée.','aOK');
+  showAl('al-config','⏳ Enregistrement de la configuration…','aOK');
+  enregistrerConfigCloud();
+}
+async function enregistrerConfigCloud(){
+  if(!dbCap){ showAl('al-config','✔ Configuration enregistrée sur cet appareil (mode local).','aOK'); return; }
+  const ok=await pushShard('school/meta',metaPayload());
+  if(ok) await pushRoles();
+  showAl('al-config',ok&&!envoiEnErreur?'✔ Configuration enregistrée dans le cloud.':'✗ Configuration PAS envoyée : vérifiez la connexion, puis enregistrez à nouveau.',ok&&!envoiEnErreur?'aOK':'aERR');
 }
 function importerLogo(inp){
   const f=inp.files[0]; if(!f)return;
@@ -1101,8 +1109,9 @@ function ajouterMatiere(){
 }
 function supprimerMatiere(i){
   const nom=DB.matieres[i]&&DB.matieres[i].nom;
+  if(!nom || !confirm('Supprimer « '+nom+' » ET TOUTES SES NOTES dans toutes les classes ? Cette action est définitive.')) return;
+  DB.classes.forEach(c=>desabonnerMatiereCloud(c.id,nom,false));
   DB.matieres.splice(i,1);
-  if(nom) DB.classes.forEach(c=>desabonnerMatiereCloud(c.id,nom,false));
   renderMatieres();
 }
 function renderMatieres(){
@@ -1150,13 +1159,7 @@ function deplacerMatiere(i,sens){
   const t=DB.matieres[i]; DB.matieres[i]=DB.matieres[j]; DB.matieres[j]=t;
   renderMatieres();
 }
-function renommerMatiere(i,val){
-  const m=DB.matieres[i]; if(!m)return;
-  const nv=(val||'').trim(), ancien=m.nom;
-  if(!nv||nv===ancien){ renderMatieres(); return; }
-  if(DB.matieres.some((x,k)=>k!==i && x.nom.toLowerCase()===nv.toLowerCase())){
-    showAl('al-config','Une matière porte déjà ce nom.','aERR'); renderMatieres(); return;
-  }
+function migrerNomMatiere(ancien,nv){
   // 1) migrer les notes
   Object.keys(DB.notes||{}).forEach(cid=>{
     ['T1','T2','T3'].forEach(tri=>{
@@ -1180,13 +1183,22 @@ function renommerMatiere(i,val){
       DB.suivi[p[0]+'|'+p[1]+'|'+nv]=DB.suivi[cle]; delete DB.suivi[cle];
     }
   });
-  // 4) retirer l'ancien partage cloud (le nouveau est recréé à la prochaine synchro)
-  DB.classes.forEach(c=>{ try{ desabonnerMatiereCloud(c.id,ancien,false); }catch(e){} });
+}
+function renommerMatiere(i,val){
+  const m=DB.matieres[i]; if(!m)return;
+  const nv=(val||'').trim(), ancien=m.nom;
+  if(!nv||nv===ancien){ renderMatieres(); return; }
+  if(DB.matieres.some((x,k)=>k!==i && x.nom.toLowerCase()===nv.toLowerCase())){
+    showAl('al-config','Une matière porte déjà ce nom.','aERR'); renderMatieres(); return;
+  }
+  matiereSlug(ancien); // fige l'identifiant avant de changer le nom
+  DB.classes.forEach(c=>desabonnerMatiereCloud(c.id,ancien,true)); // aucune suppression
+  migrerNomMatiere(ancien,nv);
   m.nom=nv;
-  DB.classes.forEach(c=>marquerNotesSales(c.id,nv));
   renderMatieres();
   if(q('aff-classe') && q('aff-classe').value) renderAffectations();
-  showAl('al-config','✔ « '+ancien+' » renommée en « '+nv+' » — notes et affectations conservées.','aOK');
+  showAl('al-config','✔ « '+ancien+' » renommée en « '+nv+' » — notes et affectations conservées. Envoi en cours…','aOK');
+  enregistrerConfigCloud();
 }
 function majBlocMatiere(i,val){ if(DB.matieres[i]) DB.matieres[i].bloc=val; }
 
@@ -1229,7 +1241,7 @@ function renderClasses(){
   const tb=q('tb-classes');
   if(!DB.classes.length){tb.innerHTML='<tr><td colspan="5" class="empty">Aucune classe créée.</td></tr>';return;}
   tb.innerHTML=DB.classes.map(c=>{
-    const eff=DB.eleves.filter(e=>e.classeId===c.id).length;
+    const eff=elevesDe(c.id).length;
     return `<tr>
       <td><strong>${c.nom}</strong></td>
       <td><input type="text" value="${c.profPrincipal||''}" onchange="majProfPrincipal('${c.id}',this.value)"></td>
@@ -1503,6 +1515,7 @@ function cleNom(x){ return (x||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'
 function renommerMatricule(ancien,nouveau){
   const e=DB.eleves.find(x=>x.matricule===ancien); if(!e)return;
   e.matricule=nouveau;
+  e.anciens=[...new Set([...(e.anciens||[]),ancien])].filter(x=>x!==nouveau);
   Object.keys(DB.notes||{}).forEach(cid=>{
     ['T1','T2','T3'].forEach(t=>{
       const tr=(DB.notes[cid]||{})[t];
@@ -1526,7 +1539,7 @@ function importerEleves(){
     const p=parseLigneEleve(l);
     if(!p){ ignores++; problemes.push('Ligne illisible : '+l); return; }
     if(!p.sexeConnu) sansSexe++;
-    const dansClasse=DB.eleves.filter(e=>e.classeId===classeId);
+    const dansClasse=elevesDe(classeId);
     let ex=null;
     if(p.matricule){
       ex=DB.eleves.find(e=>String(e.matricule).toUpperCase()===p.matricule);
@@ -1591,9 +1604,21 @@ function toggleRedoublant(matricule){
   const e=DB.eleves.find(x=>x.matricule===matricule); if(!e)return;
   e.redoublant=!e.redoublant; renderEleves();
 }
+function elevesDe(cid){
+  const l=DB.eleves.filter(e=>e.classeId===cid);
+  if(DB.config.ordreEleves==='alpha') l.sort((a,b)=>(a.nom+' '+a.prenom).localeCompare(b.nom+' '+b.prenom,'fr',{sensitivity:'base'}));
+  return l;
+}
+function changerOrdre(v){ DB.config.ordreEleves=v; renderEleves(); }
+// Ancien matricule -> élève actuel (seulement si aucun élève ne porte encore ce matricule)
+function matriculeActuel(m){
+  if(DB.eleves.some(e=>e.matricule===m)) return m;
+  const e=DB.eleves.find(x=>(x.anciens||[]).includes(m)); return e?e.matricule:m;
+}
 function renderEleves(){
+  if(q('sel-ordre')) q('sel-ordre').value=DB.config.ordreEleves||'fiche';
   const classeId=classeCourante();
-  const liste=DB.eleves.filter(e=>e.classeId===classeId);
+  const liste=elevesDe(classeId);
   q('nb-el').textContent=liste.length+' élève(s)';
   const tb=q('tb-eleves');
   if(!liste.length){tb.innerHTML='<tr><td colspan="8" class="empty">Aucun élève dans cette classe.</td></tr>';return;}
@@ -1699,7 +1724,7 @@ function changerPhotoEleve(matricule,input){
 function genererListeClasse(){
   const classeId=classeCourante();
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){ q('zone-liste-classe').innerHTML='<div class="empty">Aucun élève dans cette classe.</div>'; return; }
   const lignes=eleves.map((e,i)=>`<tr><td class="tc">${i+1}</td><td>${e.matricule}</td><td>${e.nom} ${e.prenom}</td><td class="tc">${e.sexe}</td><td>${e.ddn||'—'}</td><td style="min-width:90px"></td></tr>`).join('');
   q('zone-liste-classe').innerHTML=`<div class="bul">
@@ -1721,7 +1746,7 @@ function genererFicheReleve(){
   const classeId=q('n-classe').value, tri=q('n-tri').value, mat=q('n-mat').value;
   const cl=DB.classes.find(c=>c.id===classeId)||{};
   const m=DB.matieres.find(x=>x.nom===mat);
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length||!m){ q('zone-fiche-releve').innerHTML='<div class="empty">Sélectionnez une classe et une matière.</div>'; return; }
   const prof=nomProfPour(classeId,mat)||'________________';
   const lignes=eleves.map((e,i)=>`<tr><td class="tc">${i+1}</td><td><strong>${e.matricule}</strong></td><td>${e.nom} ${e.prenom}</td><td style="min-width:110px"></td><td style="min-width:110px"></td></tr>`).join('');
@@ -1779,7 +1804,7 @@ function downloadCSV(filename,csv){
 function exporterElevesCSV(){
   const classeId=classeCourante();
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){ showAl('al-eleves','Aucun élève à exporter.','aERR'); return; }
   const rows=[['Matricule','Nom','Prénom(s)','Sexe','Date de naissance','Lieu de naissance','Classe','Redoublant(e)','Classes redoublées']];
   eleves.forEach(e=>rows.push([e.matricule,e.nom,e.prenom,e.sexe,e.ddn||'',e.lieuNaissance||'',cl.nom||'',e.redoublant?'Oui':'Non',e.classesRedoublees||'']));
@@ -1788,7 +1813,7 @@ function exporterElevesCSV(){
 function exporterNotesCSV(){
   const classeId=q('b-classe').value, tri=q('b-tri').value;
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){ q('zone-bulletins').innerHTML='<div class="empty">Aucun élève dans cette classe.</div>'; return; }
   const rows=[['Matricule','Nom','Prénom(s)',...DB.matieres.map(m=>m.nom),'Moyenne générale','Rang']];
   const {classement}=classementClasse(classeId,tri);
@@ -1827,8 +1852,8 @@ function refreshGrilleNotes(){
   memoriserSelectionNotes();
   const classeId=q('n-classe').value, tri=q('n-tri').value, mat=q('n-mat').value;
   const m=DB.matieres.find(x=>x.nom===mat);
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
-  if(!m||!eleves.length){ q('tb-notes').innerHTML='<tr><td colspan="6" class="empty">Aucun élève ou matière.</td></tr>'; return; }
+  const eleves=elevesDe(classeId);
+  if(!m||!eleves.length){ q('tb-notes').innerHTML='<tr><td colspan="6" class="empty">'+(!m?'Aucune matière ne vous est attribuée dans cette classe.':(etatListe[classeId]||'Aucun élève dans cette classe.'))+'</td></tr>'; return; }
   q('n-titre-grille').textContent=`${mat} — ${(DB.classes.find(c=>c.id===classeId)||{}).nom||''} — ${labelTri(tri)} — coeff. ${m.coef} — /`+m.sur;
   if(!DB.notes[classeId]) DB.notes[classeId]={T1:{},T2:{},T3:{}};
   if(!DB.notes[classeId][tri]) DB.notes[classeId][tri]={};
@@ -1836,7 +1861,7 @@ function refreshGrilleNotes(){
     const nObj=DB.notes[classeId][tri][e.matricule]?.[mat];
     const val=valNote(nObj);
     const cur=nObj?(nObj.absent?'<span class="b bABS">ABS</span>':(val!==null?`<span class="b ${badge(val,20)}">${val.toFixed(2)}</span>`:'—')):'—';
-    return `<tr>
+    return `<tr data-m="${e.matricule}">
       <td class="rang">${e.matricule}</td>
       <td><strong>${e.nom}</strong> ${e.prenom}</td>
       <td><input class="note-inp" id="nd-${i}" type="number" min="0" max="${m.sur}" step="0.25" placeholder="—" value="${nObj&&nObj.devoirs!==null&&nObj.devoirs!==undefined?nObj.devoirs:''}" oninput="this.classList.toggle('filled',this.value!=='');grilleModifiee=true;"></td>
@@ -1868,11 +1893,15 @@ async function enregistrerNotesGrille(){
   const classeId=q('n-classe').value, tri=q('n-tri').value, mat=q('n-mat').value;
   const m=DB.matieres.find(x=>x.nom===mat);
   if(!m)return;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!DB.notes[classeId]) DB.notes[classeId]={T1:{},T2:{},T3:{}};
   if(!DB.notes[classeId][tri]) DB.notes[classeId][tri]={};
   let nb=0, nbModif=0;
-  eleves.forEach((e,i)=>{
+  const lignes=[...q('tb-notes').querySelectorAll('tr[data-m]')].map(tr=>tr.dataset.m);
+  eleves.forEach(e=>{
+    let i=lignes.indexOf(String(e.matricule));
+    if(i<0) i=lignes.findIndex(m=>(e.anciens||[]).includes(m)); // matricule changé pendant la saisie
+    if(i<0) return;
     if(!DB.notes[classeId][tri][e.matricule]) DB.notes[classeId][tri][e.matricule]={};
     const abs=q('na-'+i)?.checked;
     const rawD=parseFloat(q('nd-'+i)?.value);
@@ -1942,7 +1971,7 @@ function importerNotesDevoirsCompo(){
   const classeId=q('n-classe').value, tri=q('n-tri').value, mat=q('n-mat').value;
   const m=DB.matieres.find(x=>x.nom===mat);
   if(!m){showAl('al-import-notes','Sélectionnez une matière.','aERR');return;}
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){showAl('al-import-notes','Aucun élève dans cette classe.','aERR');return;}
   if(!DB.notes[classeId]) DB.notes[classeId]={T1:{},T2:{},T3:{}};
   if(!DB.notes[classeId][tri]) DB.notes[classeId][tri]={};
@@ -2026,7 +2055,7 @@ function badge(val,sur=20){
   if(v>=16)return'bA';if(v>=14)return'bB';if(v>=12)return'bC';if(v>=10)return'bD';return'bE';
 }
 function classementClasse(classeId,tri){
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const res=eleves.map(e=>({e,r:moyEleve(classeId,tri,e.matricule)})).filter(x=>x.r);
   res.sort((a,b)=>b.r.moy-a.r.moy);
   res.forEach((x,i)=>x.rang=i+1);
@@ -2046,7 +2075,7 @@ function imprimerZoneBulletins(){
 }
 
 function tableauSexeHTML(classeId,tri){
-  const tous=DB.eleves.filter(e=>e.classeId===classeId);
+  const tous=elevesDe(classeId);
   const calc=(sexe)=>{
     const groupe=sexe==='T'?tous:tous.filter(e=>e.sexe===sexe);
     const abandons=groupe.filter(e=>e.abandon).length;
@@ -2073,7 +2102,7 @@ function tableauSexeHTML(classeId,tri){
 }
 function ficheClasseHTML(classeId,tri,ordre){
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const mats=DB.matieres.filter(m=>sansAccents(m.nom)!=='assiduite');
   if(!eleves.length) return `<div class="fp"><div class="fp-top"><div class="l3">${cl.nom||'—'}</div></div><div class="empty">Aucun élève dans cette classe.</div></div>`;
   const {classement}=classementClasse(classeId,tri);
@@ -2161,7 +2190,7 @@ function ficheClasseHTML(classeId,tri,ordre){
 
 function classementAfficheHTML(classeId,tri){
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const {classement}=classementClasse(classeId,tri);
   const annee=(DB.config.annee||'').replace(/[–—]/g,' / ');
   const entete=`<div class="cl-top">
@@ -2212,7 +2241,7 @@ function bilanPct(n,d){
 function bilanN(n){ return n<10?'0'+n:String(n); }
 function bilanMoy(m){ const t=m.toFixed(2).split('.'); return (t[0].length<2?'0'+t[0]:t[0])+','+t[1]; }
 function bilanStats(classeId,tri){
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const {classement}=classementClasse(classeId,tri);
   const sx=e=>e.sexe==='F'?'F':'G';
   const compte=(liste)=>({T:liste.length,G:liste.filter(e=>sx(e)==='G').length,F:liste.filter(e=>sx(e)==='F').length});
@@ -2272,7 +2301,7 @@ function afficherFichePP(toutes){
 ════════════════════════════════ */
 function initBulletins(){
   const classeId=q('b-classe').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   q('b-eleve').innerHTML=eleves.map(e=>`<option value="${e.matricule}">${e.nom} ${e.prenom}</option>`).join('')||'<option value="">Aucun élève</option>';
 }
 function afficherBulletin(){
@@ -2282,7 +2311,7 @@ function afficherBulletin(){
 }
 function tousLesBulletins(){
   const classeId=q('b-classe').value, tri=q('b-tri').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){ q('zone-bulletins').innerHTML='<div class="empty">Aucun élève dans cette classe.</div>'; return; }
   q('zone-bulletins').innerHTML=eleves.map(e=>genBulletinHTML(classeId,tri,e.matricule)).join('');
 }
@@ -2542,7 +2571,7 @@ window.addEventListener('afterprint', function(){
 });
 function genererCartes(){
   const sel=q('ca-classe').value;
-  const eleves= sel==='__all__' ? DB.eleves.slice() : DB.eleves.filter(e=>e.classeId===sel);
+  const eleves= sel==='__all__' ? DB.eleves.slice() : elevesDe(sel);
   if(!eleves.length){ q('zone-cartes').innerHTML='<div class="empty">Aucun élève à afficher.</div>'; return; }
   const logoHTML=DB.config.logo?`<img src="${DB.config.logo}">`:(DB.config.etab||'É').charAt(0);
   const cartesHTML=eleves.map(e=>{
@@ -2575,7 +2604,7 @@ function genererCartes(){
 function initDocuments(){ updateDocEleveOptions(); renderPenalites(); }
 function updateDocEleveOptions(){
   const classeId=q('doc-classe').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   q('doc-eleve').innerHTML=eleves.map(e=>`<option value="${e.matricule}">${e.nom} ${e.prenom}</option>`).join('')||'<option value="">Aucun élève</option>';
 }
 function docEleveCourant(){ return q('doc-eleve').value; }
@@ -2944,7 +2973,7 @@ function genererFicheClasseSexe(){
   const classeId=q('st-classe').value, tri=q('st-tri').value;
   const cl=DB.classes.find(c=>c.id===classeId);
   if(!cl){ q('zone-fiche-sexe').innerHTML='<div class="empty">Sélectionnez une classe.</div>'; return; }
-  const tousEleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const tousEleves=elevesDe(classeId);
   const calc=(sexe)=>{
     const groupe = sexe==='T' ? tousEleves : tousEleves.filter(e=>e.sexe===sexe);
     const theorique = groupe.length;
@@ -3026,7 +3055,7 @@ function initAbsences(){
 }
 function renderAppel(){
   const classeId=q('ap-classe').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const tb=q('tb-appel');
   if(!eleves.length){tb.innerHTML='<tr><td colspan="4" class="empty">Aucun élève dans cette classe.</td></tr>';return;}
   const dureeDefaut=parseFloat(q('ap-duree').value)||1;
@@ -3047,7 +3076,7 @@ function renderRecapAbsences(){
   const tb=q('tb-recap-abs'); if(!tb) return;
   const classeId=q('ai-classe').value, tri=q('ai-tri').value;
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   q('ai-recap-titre').textContent=eleves.length?`— ${cl.nom||''} — ${labelTri(tri)}`:'';
   if(!eleves.length){ tb.innerHTML='<tr><td colspan="4" class="empty">Aucun élève dans cette classe.</td></tr>'; return; }
   let totNJ=0,totJ=0;
@@ -3061,14 +3090,14 @@ function renderRecapAbsences(){
 }
 function prefillAbsencesClasse(){
   const classeId=q('ai-classe').value, tri=q('ai-tri').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   if(!eleves.length){ q('ai-res').innerHTML='<div class="alert aERR">Aucun élève dans cette classe.</div>'; return; }
   q('ai-txt').value=eleves.map(e=>`${e.matricule}\t${e.nom} ${e.prenom}\t${fmtH(heuresAbsTri(e.matricule,tri,false,true))}\t${fmtH(heuresAbsTri(e.matricule,tri,true,true))}`).join('\n');
 }
 function importerAbsences(){
   const classeId=q('ai-classe').value, tri=q('ai-tri').value;
   const cl=DB.classes.find(c=>c.id===classeId)||{};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   const res=q('ai-res');
   if(!eleves.length){ res.innerHTML='<div class="alert aERR">Aucun élève dans cette classe.</div>'; return; }
   const lignes=q('ai-txt').value.split('\n').map(l=>l.trim()).filter(l=>l!=='');
@@ -3125,7 +3154,7 @@ function nextAbsId(){
 }
 function enregistrerAppel(){
   const classeId=q('ap-classe').value, date=q('ap-date').value.trim()||new Date().toLocaleDateString('fr-FR'), tri=q('ap-tri').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   let nb=0;
   eleves.forEach((e,i)=>{
     if(q('apc-'+i)?.checked){
@@ -3140,7 +3169,7 @@ function enregistrerAppel(){
 }
 function updateAbEleveOptions(){
   const classeId=q('ab-classe').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   q('ab-eleve').innerHTML=eleves.map(e=>`<option value="${e.matricule}">${e.nom} ${e.prenom}</option>`).join('')||'<option value="">Aucun élève</option>';
 }
 function supprimerAbsence(id){
@@ -3173,7 +3202,7 @@ function initScolarite(){
 }
 function updateScEleveOptions(){
   const classeId=q('sc-classe').value;
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   q('sc-eleve').innerHTML=eleves.map(e=>`<option value="${e.matricule}">${e.nom} ${e.prenom}</option>`).join('')||'<option value="">Aucun élève</option>';
 }
 function nextPaId(){
@@ -3224,7 +3253,7 @@ function renderScolariteClasses(){
   const tb=q('tb-scolarite-classes');
   if(!DB.classes.length){tb.innerHTML='<tr><td colspan="6" class="empty">Aucune classe.</td></tr>';return;}
   tb.innerHTML=DB.classes.map(c=>{
-    const eleves=DB.eleves.filter(e=>e.classeId===c.id);
+    const eleves=elevesDe(c.id);
     const attendu=(c.fraisAnnuel||0)*eleves.length;
     const percu=eleves.reduce((s,e)=>s+DB.paiements.filter(p=>p.matricule===e.matricule).reduce((a,p)=>a+p.montant,0),0);
     return `<tr><td><strong>${c.nom}</strong></td><td class="tc">${(c.fraisAnnuel||0).toLocaleString('fr-FR')} F</td>
@@ -3374,6 +3403,9 @@ const classeUnsubs={};    // { classeId: {eleves:fn} }
 const subscribedMatieres=new Set(); // clés "classeId::matiereSlug"
 // Notes saisies sur cet appareil et pas encore confirmées par le cloud : {cle:{all,keys:Set("T1|matricule")}}
 const notesSales={};
+const enVol=new Set(); // envois pas encore confirmés
+const etatListe={};    // classeId -> raison d'une liste d'élèves absente
+let notesOrphelines=[];
 const partagesCharges=new Set(); // partages (absences, pénalités…) réellement lus depuis le cloud : on ne les réécrit qu'ensuite
 let envoiEnErreur=false, cycleEnCours=false, grilleModifiee=false, emailVerifEnCours=false;
 let rolesPousses=new Set();
@@ -3404,14 +3436,14 @@ function cleFileLocale(){ return 'file_envoi_'+(monEmail||''); }
 function persisterFileEnvoi(){
   if(monRole!=='professeur') return;
   try{
-    const entrees=[];
-    Object.keys(notesSales).forEach(cle=>{
-      const [cid,slug]=cle.split('::'); const d=notesSales[cle];
+    const entrees=notesOrphelines.slice();
+    [...Object.entries(notesSales),...[...enVol].map(v=>[v.cle,v.d])].forEach(([cle,d])=>{
+      const [cid,slug]=cle.split('::');
       const mat=(DB.matieres.find(m=>matiereSlug(m.nom)===slug)||{}).nom; if(!mat) return;
       d.keys.forEach(k=>{
         const i=k.indexOf('|'); const tri=k.slice(0,i), mc=k.slice(i+1);
         const n=((((DB.notes[cid]||{})[tri])||{})[mc]||{})[mat];
-        if(n) entrees.push({cid,mat,tri,mc,n});
+        if(n) entrees.push({cid,mat,s:slug,tri,mc,n});
       });
     });
     if(entrees.length) localStorage.setItem(cleFileLocale(),JSON.stringify({date:Date.now(),entrees}));
@@ -3423,8 +3455,11 @@ function rejouerFileEnvoi(){
   try{
     const raw=localStorage.getItem(cleFileLocale()); if(!raw) return;
     const f=JSON.parse(raw); let nb=0;
+    notesOrphelines=[];
     (f.entrees||[]).forEach(x=>{
-      if(!combosDuProf(monProfId).some(c=>c.classeId===x.cid && c.matiere===x.mat)) return;
+      const co=combosDuProf(monProfId).find(c=>c.classeId===x.cid && (x.s?matiereSlug(c.matiere)===x.s:c.matiere===x.mat));
+      if(!co){ notesOrphelines.push(x); return; } // gardée, jamais effacée
+      x.mat=co.matiere; x.mc=matriculeActuel(x.mc);
       if(!DB.notes[x.cid]) DB.notes[x.cid]={T1:{},T2:{},T3:{}};
       if(!DB.notes[x.cid][x.tri]) DB.notes[x.cid][x.tri]={};
       if(!DB.notes[x.cid][x.tri][x.mc]) DB.notes[x.cid][x.tri][x.mc]={};
@@ -3450,7 +3485,7 @@ function marquerSuiviSale(classeId,mat,tri){
 }
 function toutMarquerSale(){ DB.classes.forEach(c=>DB.matieres.forEach(m=>marquerNotesSales(c.id,m.nom))); }
 function nbEnAttente(){
-  let n=0;
+  let n=enVol.size;
   Object.keys(notesSales).forEach(cle=>{
     const [cid,slug]=cle.split('::');
     if(DB.classes.some(c=>c.id===cid) && DB.matieres.some(m=>matiereSlug(m.nom)===slug)){
@@ -3472,11 +3507,19 @@ window.addEventListener('beforeunload',function(e){
 const matiereUnsubs={};   // { "classeId::matiereSlug": fn }
 let metaUnsub=null;
 
+// Chaque matière garde un identifiant permanent : la renommer ne déplace aucune note dans le cloud
 function matiereSlug(nom){
+  const m=DB.matieres.find(x=>x.nom===nom);
+  if(!m) return slugBrut(nom);
+  if(!m.id){ const base=slugBrut(nom); let id=base,k=2; while(DB.matieres.some(x=>x!==m&&x.id===id)) id=base+'-'+(k++); m.id=id; }
+  return m.id;
+}
+function slugBrut(nom){
   return sansAccents(nom).replace(/[^a-z0-9]+/g,'-').replace(/(^-+|-+$)/g,'')||'matiere';
 }
 function metaPayload(){
   DB.config.annee=anneeScolaireDetectee();
+  DB.matieres.forEach(m=>matiereSlug(m.nom));
   const affectationsParSlug={};
   DB.classes.forEach(c=>{
     affectationsParSlug[c.id]={};
@@ -3502,7 +3545,13 @@ function appliquerMeta(d){
   const anciennesClasses=DB.classes.map(c=>c.id);
   if(d.config) DB.config=d.config;
   if(d.blocs) DB.blocs=d.blocs;
-  if(d.matieres) DB.matieres=d.matieres;
+  if(d.matieres){
+    d.matieres.forEach(n=>{
+      const o=DB.matieres.find(x=>x.id&&x.id===n.id);
+      if(o&&o.nom!==n.nom){ DB.classes.forEach(c=>desabonnerMatiereCloud(c.id,o.nom,true)); migrerNomMatiere(o.nom,n.nom); }
+    });
+    DB.matieres=d.matieres;
+  }
   if(d.professeurs) DB.professeurs=d.professeurs;
   if(d.affectations) DB.affectations=d.affectations;
   if(d.classes) DB.classes=d.classes;
@@ -3596,7 +3645,7 @@ async function ensureClasseSync(classeId){
 }
 function buildMatierePayload(classeId,matiereNom,keys,suiviTris,supp){
   const payload={nom:matiereNom, T1:{}, T2:{}, T3:{}, suivi:{}};
-  const eleves=DB.eleves.filter(e=>e.classeId===classeId);
+  const eleves=elevesDe(classeId);
   ['T1','T2','T3'].forEach(tri=>{
     eleves.forEach(e=>{
       if(keys && !keys.has(tri+'|'+e.matricule)) return;
@@ -3630,15 +3679,16 @@ async function pushMatiereShard(classeId,matiereNom,force){
     if(d.all) cur.all=true;
     d.keys.forEach(k=>cur.keys.add(k)); d.supp.forEach(k=>cur.supp.add(k)); d.suivi.forEach(k=>cur.suivi.add(k));
   };
+  const vol={cle,d}; if(!force) enVol.add(vol);
   try{
     const ecriture=dbCap.doc('school_notes/'+classeId+'/matieres/'+slug).set(payload,{merge:true});
     const delai=new Promise((_,rej)=>setTimeout(()=>rej(new Error('délai dépassé')),20000));
     await Promise.race([ecriture,delai]);
-    dernierEnvoiOK=new Date();
+    enVol.delete(vol); dernierEnvoiOK=new Date();
     signalerEnvoiRetabli();
     return true;
   }catch(e){
-    rendre(); signalerErreurEnvoi(e); return false;
+    enVol.delete(vol); rendre(); signalerErreurEnvoi(e); return false;
   }
 }
 async function ensureClasseMatiereSync(classeId,matiereNom){
@@ -3654,7 +3704,10 @@ async function ensureClasseMatiereSync(classeId,matiereNom){
     const sales=notesSales[cle];
     ['T1','T2','T3'].forEach(tri=>{
       if(!DB.notes[classeId][tri]) DB.notes[classeId][tri]={};
-      Object.entries(d[tri]||{}).forEach(([matricule,val])=>{
+      Object.entries(d[tri]||{}).forEach(([cleRecue,val])=>{
+        const matricule=matriculeActuel(cleRecue);
+        // note arrivée sous un ancien matricule : ne remplace jamais celle du nouveau
+        if(matricule!==cleRecue && (d[tri]||{})[matricule]!==undefined) return;
         // une note saisie ici et pas encore envoyée n'est jamais écrasée par une version plus ancienne du cloud
         if(sales && (sales.all || sales.keys.has(tri+'|'+matricule))) return;
         if(!DB.notes[classeId][tri][matricule]) DB.notes[classeId][tri][matricule]={};
@@ -3832,8 +3885,9 @@ async function initCloud(){
     }, ()=>{});
 
     rolesPousses=new Set(Object.keys(construireRolesDocs()));
+    await pushRoles();
+    for(const c of DB.classes){ if(await ensureClasseSync(c.id)) await publierListe(c.id); }
     for(const c of DB.classes){
-      await ensureClasseSync(c.id);
       for(const m of DB.matieres){ await ensureClasseMatiereSync(c.id, m.nom); }
     }
 
@@ -3881,7 +3935,7 @@ function construireRolesDocs(){
     const combos=combosDuProf(pr.id);
     const classesIds=[...new Set(combos.map(c=>c.classeId))];
     const aff={}; combos.forEach(c=>{ (aff[c.classeId]=aff[c.classeId]||{})[c.matiere]=pr.id; });
-    const mats=[...new Set(combos.map(c=>c.matiere))].map(n=>DB.matieres.find(m=>m.nom===n)).filter(Boolean).map(m=>({nom:m.nom,coef:m.coef,sur:m.sur||20}));
+    const mats=[...new Set(combos.map(c=>c.matiere))].map(n=>DB.matieres.find(m=>m.nom===n)).filter(Boolean).map(m=>({id:matiereSlug(m.nom),nom:m.nom,coef:m.coef,sur:m.sur||20}));
     docs[e]={role:'professeur',profId:pr.id,nom:pr.nom||'',uid:pr.uid||'',
       combos:combos.map(c=>c.classeId+'__'+matiereSlug(c.matiere)),
       classes:classesIds,
@@ -3917,7 +3971,7 @@ function appliquerVueProf(role){
   const v=role.vue||{};
   DB.config.etab=v.etab||DB.config.etab; DB.config.annee=v.annee||DB.config.annee;
   DB.classes=(v.classes||[]).map(c=>({id:c.id,nom:c.nom,profPrincipal:'',fraisAnnuel:0}));
-  DB.matieres=(v.matieres||[]).map(m=>({nom:m.nom,coef:m.coef,sur:m.sur||20}));
+  DB.matieres=(v.matieres||[]).map(m=>({id:m.id,nom:m.nom,coef:m.coef,sur:m.sur||20}));
   DB.affectations=v.affectations||{};
   DB.notes={};
   DB.classes.forEach(c=>{ if(!DB.affectations[c.id]) DB.affectations[c.id]={}; DB.notes[c.id]={T1:{},T2:{},T3:{}}; });
@@ -3933,6 +3987,7 @@ async function ensureRosterSync(classeId){
   subscribedClasses.add(classeId);
   const key='school_roster/'+classeId, ref=dbCap.doc(key);
   const appliquer=(d)=>{
+    delete etatListe[classeId];
     const liste=(d.liste||[]).map(x=>Object.assign({},x,{classeId}));
     DB.eleves=DB.eleves.filter(e=>e.classeId!==classeId).concat(liste);
   };
@@ -3940,13 +3995,18 @@ async function ensureRosterSync(classeId){
     const snap=await ref.get();
     if(snap.exists && snap.data()){ appliquer(snap.data()); shardCache[key]=JSON.stringify(snap.data()); }
     else if(snap.metadata && snap.metadata.fromCache){ throw new Error('lecture incertaine (hors ligne)'); }
-  }catch(e){ subscribedClasses.delete(classeId); return false; }
+    else etatListe[classeId]="La liste de cette classe n'a pas encore été publiée : le Directeur doit ouvrir le logiciel avec internet.";
+  }catch(e){
+    subscribedClasses.delete(classeId);
+    etatListe[classeId]=e&&e.code==='permission-denied'?"Accès à la liste refusé par le serveur (permission-denied) : prévenez le Directeur.":"Liste non chargée : vérifiez internet, nouvel essai automatique.";
+    setSaveStatus('✗ '+etatListe[classeId],'err'); refreshAllViews(); return false;
+  }
   classeUnsubs[classeId]={roster:ref.onSnapshot(snap=>{
     if(!snap.exists) return;
     const str=JSON.stringify(snap.data());
     if(shardCache[key]===str) return;
     shardCache[key]=str; appliquer(snap.data()); refreshAllViews();
-  },()=>{})};
+  },()=>{ subscribedClasses.delete(classeId); })};
   refreshAllViews();
   return true;
 }
@@ -3959,6 +4019,15 @@ async function initCloudProf(){
     }
     rejouerFileEnvoi(); persisterFileEnvoi();
     setSaveStatus('☁ Connecté — vos notes sont envoyées automatiquement.','ok');
+    let base=null;
+    dbCap.doc('school_roles/'+monEmail).onSnapshot(snap=>{
+      if(!snap.exists || (snap.metadata&&snap.metadata.fromCache)) return;
+      const x=snap.data(), sig=JSON.stringify([x.combos,(x.vue&&x.vue.matieres||[]).map(m=>[m.id,m.nom,m.coef,m.sur])]);
+      if(base===null){ base=sig; return; }
+      if(sig===base) return;
+      if(!grilleModifiee && nbEnAttente()===0) location.reload();
+      else alert('Le Directeur a modifié vos classes ou matières. Enregistrez vos notes puis actualisez la page.');
+    },()=>{});
     resyncUI();
     setInterval(cycleSynchro,3500);
     return true;
@@ -3966,27 +4035,29 @@ async function initCloudProf(){
 }
 async function cycleProf(){
   for(const c of DB.classes){
-    if(!(await ensureRosterSync(c.id))) return;
+    await ensureRosterSync(c.id); // un échec ne bloque ni les notes ni les autres classes
     for(const mat of matieresDuProfDansClasse(c.id)){
-      if(!(await ensureClasseMatiereSync(c.id,mat))) return;
+      await ensureClasseMatiereSync(c.id,mat);
       await pushMatiereShard(c.id,mat);
     }
   }
   persisterFileEnvoi();
 }
+async function publierListe(cid){
+  const liste=elevesDe(cid);
+  return pushShard('school_roster/'+cid,{liste:liste.map(e=>({matricule:e.matricule,nom:e.nom,prenom:e.prenom,sexe:e.sexe,abandon:!!e.abandon,anciens:e.anciens||[]}))});
+}
 async function cycleDirection(){
   await pushShard('school/meta', metaPayload());
   await pushRoles();
-  let reseauOK=true;
   for(const c of DB.classes){
-    if(!reseauOK) break;
-    if(!(await ensureClasseSync(c.id))){ reseauOK=false; break; }
-    const liste=DB.eleves.filter(e=>e.classeId===c.id);
-    await pushShard('school_eleves/'+c.id, {liste});
-    await pushShard('school_roster/'+c.id, {liste:liste.map(e=>({matricule:e.matricule,nom:e.nom,prenom:e.prenom,sexe:e.sexe,abandon:!!e.abandon}))});
+    if(!(await ensureClasseSync(c.id))) continue;
+    await pushShard('school_eleves/'+c.id, {liste:DB.eleves.filter(e=>e.classeId===c.id)});
+    await publierListe(c.id);
+  }
+  for(const c of DB.classes){
     for(const m of DB.matieres){
-      if(!(await ensureClasseMatiereSync(c.id, m.nom))){ reseauOK=false; break; }
-      await pushMatiereShard(c.id, m.nom);
+      if(await ensureClasseMatiereSync(c.id, m.nom)) await pushMatiereShard(c.id, m.nom);
     }
   }
   // un partage n'est réécrit que s'il a d'abord été lu depuis le cloud (sinon une liste vide écraserait les vraies données)
